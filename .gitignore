@@ -1,3 +1,7 @@
 default.profraw
 .DS_Store
 node_modules/
+local-model/.venv/
+local-model/out/
+local-model/img2img-turbo/
+__pycache__/

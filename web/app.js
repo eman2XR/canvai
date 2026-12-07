@@ -86,24 +86,51 @@ function toSVG() {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" fill="none" stroke-linecap="round" stroke-linejoin="round">\n${body}\n</svg>`;
 }
 
-// The right pane shows either the raw strokes ('sketch') or the latest AI redraw ('ai').
-let view = 'sketch';
-let aiSVG = '';
-const currentSVG = () => (view === 'ai' && aiSVG ? aiSVG : toSVG());
+// The right pane shows the finished drawings ('result') or the sketch as SVG ('sketch').
+let view = 'result';
+// Finished drawings, newest last: { type: 'image', mime, data } or { type: 'svg', svg }, plus instruction, model, secs.
+const results = [];
+let shown = -1;
+const currentResult = () => results[shown] || null;
 
 function showView() {
-  const svg = currentSVG();
-  preview.innerHTML = svg;
-  code.textContent = svg;
-  document.querySelectorAll('.tab').forEach((t) => {
-    t.classList.toggle('active', t.dataset.view === view);
-    if (t.dataset.view === 'ai') t.disabled = !aiSVG;
+  const out = document.querySelector('.out');
+  out.classList.toggle('result-mode', view === 'result');
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.view === view));
+  if (view === 'sketch') {
+    const svg = toSVG();
+    preview.innerHTML = svg;
+    code.textContent = svg;
+  } else {
+    const r = currentResult();
+    if (!r) preview.innerHTML = '<p class="empty">Sketch something, then say or type what it should become.</p>';
+    else if (r.type === 'image') preview.innerHTML = `<img alt="" src="data:${r.mime};base64,${r.data}">`;
+    else preview.innerHTML = r.svg;
+  }
+  renderHistory();
+  copyBtn.textContent = copyLabel();
+  downloadBtn.textContent = downloadLabel();
+}
+
+function renderHistory() {
+  const strip = document.querySelector('#history');
+  strip.hidden = view !== 'result' || results.length < 2;
+  strip.innerHTML = '';
+  results.forEach((r, i) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `thumb${i === shown ? ' active' : ''}`;
+    b.title = r.instruction || 'Drawing';
+    b.innerHTML = r.type === 'image' ? `<img alt="" src="data:${r.mime};base64,${r.data}">` : r.svg;
+    b.addEventListener('click', () => { shown = i; showView(); });
+    strip.appendChild(b);
   });
 }
 
 function updateSVG() {
   if (view === 'sketch') showView();
   scheduleSnapshot();
+  liveRedraw();
 }
 
 function pointFrom(ev) {
@@ -231,22 +258,48 @@ $('#undo').addEventListener('click', undo);
 $('#redo').addEventListener('click', redo);
 $('#clear').addEventListener('click', clearAll);
 
-$('#copy').addEventListener('click', async () => {
-  const btn = $('#copy');
+const copyBtn = $('#copy');
+const downloadBtn = $('#download');
+const isImage = () => view === 'result' && currentResult()?.type === 'image';
+const exportSVG = () => (view === 'result' && currentResult()?.type === 'svg' ? currentResult().svg : toSVG());
+function copyLabel() { return isImage() ? 'Copy image' : 'Copy SVG'; }
+function downloadLabel() { return isImage() ? 'Download PNG' : 'Download SVG'; }
+const b64ToBlob = (data, mime) => new Blob([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], { type: mime });
+
+copyBtn.addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText(currentSVG());
-    btn.textContent = 'Copied';
+    if (isImage()) {
+      const r = currentResult();
+      // Clipboard images must be PNG; other formats are converted first.
+      let blob = b64ToBlob(r.data, r.mime);
+      if (r.mime !== 'image/png') {
+        const bmp = await createImageBitmap(blob);
+        const c = document.createElement('canvas');
+        c.width = bmp.width;
+        c.height = bmp.height;
+        c.getContext('2d').drawImage(bmp, 0, 0);
+        blob = await new Promise((res) => c.toBlob(res, 'image/png'));
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+    } else {
+      await navigator.clipboard.writeText(exportSVG());
+    }
+    copyBtn.textContent = 'Copied';
   } catch {
-    btn.textContent = 'Copy failed';
+    copyBtn.textContent = 'Copy failed';
   }
-  setTimeout(() => (btn.textContent = 'Copy SVG'), 1200);
+  setTimeout(() => (copyBtn.textContent = copyLabel()), 1200);
 });
 
-$('#download').addEventListener('click', () => {
-  const url = URL.createObjectURL(new Blob([currentSVG()], { type: 'image/svg+xml' }));
+downloadBtn.addEventListener('click', () => {
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+  const r = currentResult();
+  const blob = isImage() ? b64ToBlob(r.data, r.mime) : new Blob([exportSVG()], { type: 'image/svg+xml' });
+  const ext = isImage() ? (r.mime.split('/')[1] || 'png').replace('jpeg', 'jpg') : 'svg';
+  const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `${view === 'ai' ? 'ai-' : ''}drawing-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.svg`;
+  a.download = `${view === 'result' ? 'canvai' : 'sketch'}-${stamp}.${ext}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
@@ -365,14 +418,18 @@ const RULES = `You are a friendly creative partner looking at a drawing canvas w
 - Comment on, guess, or help improve the drawing when asked. If they ask what you see, describe it plainly.
 - Do not describe every frame unprompted; speak when the user talks to you or asks a question.
 - If you are not sure what something is, say so and guess.
-- When the user asks to clean up, redraw, polish, vectorize or make the drawing nice (optionally in a style), call beautify_drawing with the style they asked for. It takes about half a minute; say briefly that you are on it, and tell them when it is done.`;
+- When the user asks you to turn the sketch into something, make it nicer, or change the last drawing ("make this a person sitting down", "now make him wave", "in watercolor"), call make_drawing with their request as the instruction, written out in full. Set edit_previous to true only when they want to change the last finished drawing rather than start again from the sketch. Say very briefly that you are on it; when the tool answers, tell them it is ready in a few words.`;
 
-const BEAUTIFY_TOOL = {
-  name: 'beautify_drawing',
-  description: 'Redraws the rough sketch on the canvas as a clean, polished SVG illustration, shown in the AI version tab.',
+const MAKE_TOOL = {
+  name: 'make_drawing',
+  description: 'Turns the rough sketch on the canvas into a finished drawing following an instruction, and shows it next to the canvas.',
   parameters: {
     type: 'OBJECT',
-    properties: { style: { type: 'STRING', description: 'Optional style, for example "flat icon", "line art", "colorful cartoon", "technical diagram".' } },
+    properties: {
+      instruction: { type: 'STRING', description: 'What the drawing should become, for example "a person sitting on a chair, cartoon style".' },
+      edit_previous: { type: 'BOOLEAN', description: 'True to change the last finished drawing instead of starting again from the sketch.' },
+    },
+    required: ['instruction'],
   },
 };
 
@@ -538,7 +595,7 @@ async function connect(key) {
         systemInstruction: { parts: [{ text: RULES }] },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
-        tools: [{ functionDeclarations: [BEAUTIFY_TOOL] }],
+        tools: [{ functionDeclarations: [MAKE_TOOL] }],
       },
     });
   };
@@ -554,13 +611,20 @@ async function connect(key) {
     }
     if (msg.toolCall) {
       for (const fc of msg.toolCall.functionCalls || []) {
-        if (fc.name !== BEAUTIFY_TOOL.name) {
+        if (fc.name !== MAKE_TOOL.name) {
           session.toolResponse(fc.id, fc.name, { error: 'Unknown tool' });
           continue;
         }
-        note(`Gemini is redrawing the sketch${fc.args?.style ? ` (${fc.args.style})` : ''}...`);
-        beautify(fc.args?.style || '').then(
-          (title) => session.toolResponse(fc.id, fc.name, { result: `Done. The clean SVG is now shown in the AI version tab. It depicts: ${title || 'the sketch'}.` }),
+        const instruction = fc.args?.instruction || '';
+        if (liveOn) {
+          promptInput.value = instruction;
+          liveRedraw();
+          session.toolResponse(fc.id, fc.name, { result: 'Updating the live drawing now; it redraws in about a second.' });
+          continue;
+        }
+        note(`Making: ${instruction || 'a finished drawing'}...`);
+        makeDrawing(instruction, { editPrevious: !!fc.args?.edit_previous }).then(
+          (r) => session.toolResponse(fc.id, fc.name, { result: `Done in ${r.secs} seconds; the drawing is shown next to the canvas.` }),
           (e) => session.toolResponse(fc.id, fc.name, { error: e.message }),
         );
       }
@@ -633,25 +697,35 @@ $('#talkForm').addEventListener('submit', (ev) => {
   live.text(t);
 });
 
-// ---------- AI redraw ----------
+// ---------- Making drawings ----------
 
-// Picks the strongest text-and-vision model the key can use for generateContent: highest version, Pro over Flash.
-const SVG_MODEL_STORE = 'canvai-svg-model';
-async function findSvgModel(key) {
+// The model list is fetched once per page load.
+let modelList = null;
+async function listModels(key) {
+  if (modelList) return modelList;
   const res = await fetch(`https://${HOST}/v1beta/models?pageSize=200`, { headers: { 'x-goog-api-key': key } });
   if (!res.ok) throw new Error(res.status === 400 || res.status === 403 ? 'Gemini did not accept this key.' : `Gemini answered ${res.status}.`);
-  const models = ((await res.json()).models || [])
+  modelList = ((await res.json()).models || [])
     .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
-    .map((m) => m.name.replace(/^models\//, ''))
-    .filter((n) => /^gemini-\d/.test(n) && !/(live|tts|image|audio|embed|lite|robotics|computer|nano|thinking-exp)/.test(n))
-    .filter((n) => !badModels().includes(n));
-  if (!models.length) throw new Error('This key has no suitable Gemini model.');
-  const score = (n) => {
-    const v = parseFloat(n.match(/^gemini-(\d+(?:\.\d+)?)/)[1]);
-    return v * 100 + (/pro/.test(n) ? 20 : /flash/.test(n) ? 10 : 0) + (/preview|exp/.test(n) ? 0 : 1) - (/-\d{2}-\d{2}$|-\d{3}$/.test(n) ? 0.5 : 0);
-  };
-  models.sort((a, b) => score(b) - score(a));
-  return models;
+    .map((m) => m.name.replace(/^models\//, ''));
+  return modelList;
+}
+const versionOf = (n) => parseFloat((n.match(/^gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+
+// Gemini models that draw images from images and text, fastest first: Flash before Pro, then newest.
+async function imageModels(key) {
+  const bad = badModels();
+  const score = (n) => (/flash/.test(n) ? 1000 : 0) + versionOf(n) * 10 + (/preview|exp/.test(n) ? 0 : 1);
+  return (await listModels(key)).filter((n) => /^gemini-/.test(n) && /image/.test(n) && !bad.includes(n)).sort((a, b) => score(b) - score(a));
+}
+
+// Text-and-vision models for the SVG fallback: newest first, Pro before Flash.
+async function svgModels(key) {
+  const bad = badModels();
+  const score = (n) => versionOf(n) * 100 + (/pro/.test(n) ? 20 : /flash/.test(n) ? 10 : 0) + (/preview|exp/.test(n) ? 0 : 1);
+  return (await listModels(key))
+    .filter((n) => /^gemini-\d/.test(n) && !/(live|tts|image|audio|embed|lite|robotics|computer|nano|thinking-exp)/.test(n) && !bad.includes(n))
+    .sort((a, b) => score(b) - score(a));
 }
 
 // Removes anything executable or external from model-written SVG before it is shown.
@@ -790,149 +864,287 @@ async function streamSVG(model, key, parts, onText, stream = true) {
   return { ok: false, status: 400, msg: 'Gemini refused every thinking setting.' };
 }
 
-function beautifyPrompt(style) {
+// Asks an image model for one picture. Resolves to { ok, mime, data } or { ok: false, status, msg }.
+async function requestImage(model, key, parts) {
+  rlog(`${model} image request`);
+  let res;
+  try {
+    res = await fetch(`https://${HOST}/v1beta/models/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig: { responseModalities: ['TEXT', 'IMAGE'] } }),
+    });
+  } catch (e) {
+    rlog(`connection failed: ${e.message}`);
+    return { ok: false, status: 0, msg: `Connection failed: ${e.message}` };
+  }
+  rlog(`HTTP ${res.status}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg = data.error?.message || `Gemini answered ${res.status}.`;
+    rlog(`error: ${msg.slice(0, 200)}`);
+    return { ok: false, status: res.status, msg };
+  }
+  const outParts = data.candidates?.[0]?.content?.parts || [];
+  const img = outParts.find((p) => p.inlineData?.mimeType?.startsWith('image/'));
+  rlog(`answer received, ${usageLine(data.usageMetadata)}`);
+  if (!img) {
+    const said = outParts.map((p) => p.text || '').join(' ').trim();
+    const reason = data.candidates?.[0]?.finishReason || data.promptFeedback?.blockReason || '';
+    return { ok: false, status: 200, msg: said || `Gemini did not return an image${reason ? ` (${reason})` : ''}.` };
+  }
+  return { ok: true, mime: img.inlineData.mimeType, data: img.inlineData.data };
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Tries models in order until one answers. A busy model is retried once; a model the key cannot use (retired, or no
+// quota) is skipped from then on; a dropped stream is retried once without streaming. Any other error is thrown.
+// Returns { model, r }, or { model: null, msg } when no model could be used.
+async function runModels(queue, call, refill) {
+  const retried = new Set();
+  const noStream = new Set();
+  let lastMsg = 'No model was available.';
+  for (let attempt = 0; attempt < 8 && queue.length; attempt++) {
+    const model = queue.shift();
+    const r = await call(model, !noStream.has(model));
+    if (r.ok) return { model, r };
+    const { status, msg } = r;
+    lastMsg = msg;
+    if (status === 0) {
+      if (noStream.has(model)) throw new Error(msg);
+      noStream.add(model);
+      queue.unshift(model);
+      continue;
+    }
+    if (status === 503 || /high demand|overloaded|unavailable/i.test(msg)) {
+      if (!retried.has(model)) {
+        retried.add(model);
+        queue.unshift(model);
+        statusLine(`${model} is busy, retrying...`);
+        await sleep(2000);
+      }
+      continue;
+    }
+    const zero = noQuota(status, msg);
+    if (!zero && status !== 429 && !refusedModel(status, msg)) throw new Error(msg);
+    if (zero || status !== 429) markBad(model, zero ? 1 : 30);
+    // No quota on a Pro model usually means a free-tier key, so the other Pro models are skipped too.
+    if (zero && /pro/.test(model)) queue = queue.filter((m) => !/pro/.test(m));
+    const next = zero || status === 429 ? '' : suggestedModel(msg);
+    if (!queue.length) queue = await refill();
+    queue = [...new Set([next, ...queue].filter((m) => m && m !== model && !badModels().includes(m) && !retried.has(m)))];
+  }
+  return { model: null, msg: lastMsg };
+}
+
+function imagePrompt(instruction, editing) {
+  const goal = instruction || 'a clean, polished, finished version of what the sketch shows';
+  if (editing) {
+    return `The first image is the user's rough sketch; the second is the finished drawing made from it. Change the finished drawing as follows: ${goal}. Keep everything else the same: characters, style, colors and composition. Plain white background, no text, frame or watermark. Return only the image.`;
+  }
+  return `This is a rough hand-drawn sketch. Turn it into a finished drawing: ${goal}.
+Use the sketch as the guide for composition, pose, proportions and placement wherever it fits the instruction; it is a rough guide, so do not copy its wobbly lines. Unless the instruction says otherwise, use a clean, appealing illustration style on a plain white background, with no text, frame or watermark. Return only the image.`;
+}
+
+function svgPrompt(instruction) {
   const w = size.w;
   const h = size.h;
   return `You are an expert vector illustrator. The image is a rough hand-drawn sketch on a ${w}x${h} canvas, and below is the same sketch as raw SVG strokes with exact coordinates.
 
-Redraw it as a clean, polished SVG:
-- Work out what each part of the sketch depicts and draw that thing well, as a skilled illustrator would.
-- Keep the composition: same objects in the same places at about the same sizes, so the result lines up with the sketch.
-- Straighten lines that are meant to be straight; make intended circles, ellipses, rectangles, arrows and polygons geometrically clean; close shapes that are meant to be closed; make symmetric things symmetric.
-- Turn handwritten words into <text> with a clean system font (font-family="-apple-system, Helvetica, Arial, sans-serif").
-- Use a consistent stroke weight and a small, harmonious palette; add fills where they help. Keep the background transparent.
-- Style: ${style || 'clean, modern flat illustration'}.
+Turn it into a finished SVG drawing: ${instruction || 'a clean, polished version of what the sketch shows'}.
+- Use the sketch as the guide for composition, pose, proportions and placement wherever it fits the instruction.
+- Draw it well, as a skilled illustrator would: clean geometric shapes, consistent stroke weight, a small harmonious palette, fills where they help. Transparent background.
 
-Technical rules: root element <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">. First child: <title> with a short description of what it shows. Use only shapes, paths, text, groups, gradients, defs and clip paths. No scripts, no foreignObject, no external images, links or fonts. Keep the markup compact so it is quick to write: integer coordinates, no comments, no unneeded groups, defs or attributes; short ids on groups for logical parts. Output only the SVG, no explanation, no markdown fence.
+Technical rules: root element <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">. First child: <title> with a short description. Only shapes, paths, text, groups, gradients, defs and clip paths; no scripts, foreignObject, external images, links or fonts. Keep the markup compact: integer coordinates, no comments. Output only the SVG, no explanation, no markdown fence.
 
 Rough sketch strokes:
 ${toSVG()}`;
 }
 
 const aiStatus = $('#aiStatus');
-const beautifyBtn = $('#beautify');
-let beautifying = null;
+const makeBtn = $('#make');
+const promptInput = $('#prompt');
+function statusLine(text, err = false) {
+  aiStatus.classList.toggle('err', err);
+  aiStatus.textContent = text;
+}
 
-async function beautify(style) {
-  if (beautifying) return beautifying;
-  beautifying = (async () => {
-    const fail = (msg) => {
-      aiStatus.classList.add('err');
-      aiStatus.textContent = msg;
-      throw new Error(msg);
-    };
-    if (!strokes.length) fail('Draw something first.');
+let making = null;
+
+// Turns the sketch into a finished drawing: an image model first, and an SVG drawing when the key cannot use any.
+async function makeDrawing(instruction, { editPrevious = false } = {}) {
+  if (making) throw new Error('Still working on the last drawing.');
+  making = (async () => {
+    const fail = (msg) => { statusLine(msg, true); throw new Error(msg); };
+    if (!strokes.length && !(editPrevious && currentResult())) fail('Sketch something first.');
     let key = storedKey();
     if (!key) key = await askForKey();
-    if (!key) fail('A Gemini key is needed for the AI version.');
-    beautifyBtn.disabled = true;
-    aiStatus.classList.remove('err');
-    const started = Date.now();
-    redrawStart = started;
+    if (!key) fail('A Gemini key is needed to make drawings.');
+    makeBtn.disabled = true;
+    redrawStart = Date.now();
     redrawLog = [];
-    const secs = () => ((Date.now() - started) / 1000).toFixed(1);
-    let firstAt = '';
-    const tick = setInterval(() => (aiStatus.textContent = firstAt ? `Drawing... ${secs()}s` : `Thinking... ${secs()}s`), 250);
-    let lastPaint = 0;
-    // Shows the SVG as it arrives, at most a few times a second.
-    const onText = (text) => {
-      code.textContent = text;
-      const now = Date.now();
-      if (now - lastPaint < 150) return;
-      lastPaint = now;
-      const part = partialSVG(text);
-      if (!part || !part.shapes) return;
-      if (!firstAt) firstAt = secs();
-      view = 'ai';
-      preview.innerHTML = part.svg;
-      document.querySelectorAll('.tab').forEach((t) => {
-        t.classList.toggle('active', t.dataset.view === 'ai');
-        if (t.dataset.view === 'ai') t.disabled = false;
-      });
-    };
+    const secs = () => ((Date.now() - redrawStart) / 1000).toFixed(1);
+    let phase = 'Drawing';
+    const tick = setInterval(() => statusLine(`${phase}... ${secs()}s`), 250);
+    view = 'result';
+    showView();
     try {
-      const parts = [{ inlineData: { mimeType: 'image/jpeg', data: snapshot(1024) } }, { text: beautifyPrompt(style) }];
-      const saved = lsGet(SVG_MODEL_STORE);
-      let queue = saved && !badModels().includes(saved) ? [saved] : await findSvgModel(key);
-      let model = '';
-      let text = null;
-      const retried = new Set();
-      const noStream = new Set();
-      for (let attempt = 0; attempt < 8 && queue.length; attempt++) {
-        model = queue.shift();
-        const r = await streamSVG(model, key, parts, onText, !noStream.has(model));
-        if (r.ok) {
-          text = r.text;
-          lsPut(SVG_MODEL_STORE, model);
-          break;
-        }
-        const { status, msg } = r;
-        if (status === 0 && !noStream.has(model)) {
-          noStream.add(model);
-          queue.unshift(model);
-          aiStatus.textContent = 'Connection dropped, retrying without streaming...';
-          continue;
-        }
-        if (status === 0) throw new Error(msg);
-        // A busy model (503, high demand) is retried once after a pause, then another model is tried; it is not skipped later.
-        const busy = status === 503 || /high demand|overloaded|unavailable/i.test(msg);
-        if (busy) {
-          if (!retried.has(model)) {
-            retried.add(model);
-            queue.unshift(model);
-            aiStatus.textContent = `${model} is busy, retrying...`;
-            await new Promise((r2) => setTimeout(r2, 2000));
-          } else {
-            if (!queue.length) queue = (await findSvgModel(key)).filter((m) => !retried.has(m));
-            if (!queue.length) throw new Error(msg);
-          }
-          continue;
-        }
-        const zero = noQuota(status, msg);
-        if (!zero && status !== 429 && !refusedModel(status, msg)) throw new Error(msg);
-        lsPut(SVG_MODEL_STORE, '');
-        if (zero || status !== 429) markBad(model, zero ? 1 : 30);
-        if (!queue.length) queue = await findSvgModel(key);
-        // No quota on a Pro model usually means a free-tier key, so the other Pro models are skipped too.
-        if (zero && /pro/.test(model)) queue = queue.filter((m) => !/pro/.test(m));
-        const next = zero || status === 429 ? '' : suggestedModel(msg);
-        queue = [...new Set([next, ...queue].filter((m) => m && m !== model && !badModels().includes(m)))];
-        if (!queue.length) throw new Error(msg);
+      const prev = editPrevious ? currentResult() : null;
+      let result = null;
+
+      // Image models first, unless every one has already been found unusable on this key.
+      const queue = await imageModels(key);
+      if (queue.length) {
+        const parts = [{ inlineData: { mimeType: 'image/jpeg', data: snapshot(1024) } }];
+        if (prev?.type === 'image') parts.push({ inlineData: { mimeType: prev.mime, data: prev.data } });
+        parts.push({ text: imagePrompt(instruction, prev?.type === 'image') });
+        const got = await runModels(queue, (m) => requestImage(m, key, parts), () => imageModels(key));
+        if (got.model) result = { type: 'image', mime: got.r.mime, data: got.r.data, model: got.model };
+        else rlog(`no image model usable: ${got.msg.slice(0, 160)}`);
+      } else {
+        rlog('no image models on this key');
       }
-      if (text === null) throw new Error('No Gemini model on this key accepted the request.');
-      const { svg, title } = sanitizeSVG(text);
-      aiSVG = svg;
-      view = 'ai';
+
+      // SVG fallback, streamed so shapes appear as they arrive.
+      if (!result) {
+        phase = 'No image model on this key, drawing SVG';
+        let lastPaint = 0;
+        const onText = (text) => {
+          const now = Date.now();
+          if (now - lastPaint < 150) return;
+          lastPaint = now;
+          const part = partialSVG(text);
+          if (part?.shapes) preview.innerHTML = part.svg;
+        };
+        const parts = [{ inlineData: { mimeType: 'image/jpeg', data: snapshot(1024) } }, { text: svgPrompt(instruction) }];
+        const got = await runModels(await svgModels(key), (m, stream) => streamSVG(m, key, parts, onText, stream), () => svgModels(key));
+        if (!got.model) throw new Error(got.msg);
+        result = { type: 'svg', svg: sanitizeSVG(got.r.text).svg, model: got.model };
+      }
+
+      result.instruction = instruction;
+      result.secs = secs();
+      results.push(result);
+      if (results.length > 30) results.shift();
+      shown = results.length - 1;
+      view = 'result';
       showView();
       rlog('done');
-      aiStatus.textContent = `${title || 'Done'} (${model}: first shapes ${firstAt || secs()}s, done ${secs()}s)`;
+      clearInterval(tick);
+      statusLine(`${result.secs}s, ${result.model}`);
       aiStatus.title = redrawLog.join('\n');
-      return title;
+      return result;
     } catch (e) {
-      if (!aiSVG) view = 'sketch';
-      showView();
+      clearInterval(tick);
       rlog(`failed: ${e.message}`);
-      code.textContent = `Redraw log:\n${redrawLog.join('\n')}`;
-      aiStatus.classList.add('err');
-      aiStatus.textContent = e.message;
+      console.log(`[canvai] log:\n${redrawLog.join('\n')}`);
+      aiStatus.title = redrawLog.join('\n');
+      showView();
+      statusLine(e.message, true);
       throw e;
     } finally {
       clearInterval(tick);
-      beautifyBtn.disabled = false;
+      makeBtn.disabled = false;
     }
   })();
   try {
-    return await beautifying;
+    return await making;
   } finally {
-    beautifying = null;
+    making = null;
   }
 }
 
-beautifyBtn.addEventListener('click', () => beautify($('#style').value.trim()).catch(() => {}));
-$('#style').addEventListener('keydown', (ev) => ev.key === 'Enter' && beautifyBtn.click());
+makeBtn.addEventListener('click', () => makeDrawing(promptInput.value.trim()).catch(() => {}));
+promptInput.addEventListener('keydown', (ev) => ev.key === 'Enter' && (liveOn ? liveRedraw() : makeBtn.click()));
 document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
   view = t.dataset.view;
   showView();
 }));
+
+// ---------- Live local model ----------
+
+// A sketch-to-image model running on this Mac (local-model/server.py) redraws the sketch after every change.
+// When the page itself comes from the model server (on this Mac or over Wi-Fi), the model is on the same origin.
+const LIVE_URL = location.port === '8766' ? '' : 'http://127.0.0.1:8766';
+const liveBtn = $('#live');
+const shuffleBtn = $('#shuffle');
+let liveOn = false;
+let liveBusy = false;
+let livePending = false;
+let liveSeed = 42;
+
+// Renders the strokes white on black, longest side 512 px, sides multiples of 8, as the model expects.
+function liveSketch() {
+  const scale = 512 / Math.max(size.w, size.h, 1);
+  const w = Math.max(64, Math.round((size.w * scale) / 8) * 8);
+  const h = Math.max(64, Math.round((size.h * scale) / 8) * 8);
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d');
+  g.fillStyle = '#000';
+  g.fillRect(0, 0, w, h);
+  g.scale(w / size.w, h / size.h);
+  for (const s of strokes) drawStroke(g, { ...s, color: '#fff', width: Math.max(3 / scale, s.width) });
+  return c.toDataURL('image/png').split(',')[1];
+}
+
+function showLiveResult(data, ms) {
+  const entry = { type: 'image', mime: 'image/jpeg', data, instruction: promptInput.value.trim(), model: 'local sketch model', secs: (ms / 1000).toFixed(2), live: true };
+  if (results.length && results[results.length - 1].live) results[results.length - 1] = entry;
+  else results.push(entry);
+  shown = results.length - 1;
+  view = 'result';
+  showView();
+}
+
+// Sends the current sketch; while one request runs, only the newest change is kept for the next.
+async function liveRedraw() {
+  if (!liveOn) return;
+  if (liveBusy) { livePending = true; return; }
+  if (!strokes.length) return;
+  liveBusy = true;
+  liveBtn.classList.add('busy');
+  const started = performance.now();
+  try {
+    const res = await fetch(`${LIVE_URL}/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ image: liveSketch(), prompt: promptInput.value.trim() || 'a clean, detailed illustration', r: 0.4, seed: liveSeed }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `Local model answered ${res.status}.`);
+    showLiveResult(body.image, body.ms);
+    statusLine(`Live: model ${body.ms} ms, round trip ${Math.round(performance.now() - started)} ms`);
+  } catch (e) {
+    statusLine(e instanceof TypeError ? 'Local model server is not running. Start it on the Mac with: local-model/start_server.sh' : e.message, true);
+  } finally {
+    liveBusy = false;
+    liveBtn.classList.remove('busy');
+    if (livePending) { livePending = false; liveRedraw(); }
+  }
+}
+
+async function setLive(on) {
+  if (on) {
+    try {
+      const h = await (await fetch(`${LIVE_URL}/health`)).json();
+      if (!h.ready) { statusLine(h.error || 'The local model is still loading; try again in a moment.', !!h.error); return; }
+    } catch {
+      statusLine('Local model server is not running. Start it on the Mac with: local-model/start_server.sh', true);
+      return;
+    }
+  }
+  liveOn = on;
+  liveBtn.classList.toggle('on', on);
+  shuffleBtn.hidden = !on;
+  if (on) { statusLine('Live: redraws after every stroke'); liveRedraw(); }
+}
+
+liveBtn.addEventListener('click', () => setLive(!liveOn));
+shuffleBtn.addEventListener('click', () => { liveSeed = Math.floor(Math.random() * 1e6); liveRedraw(); });
+let promptTimer = null;
+promptInput.addEventListener('input', () => { clearTimeout(promptTimer); promptTimer = setTimeout(liveRedraw, 500); });
 
 showView();

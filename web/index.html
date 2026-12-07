@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com; media-src 'self' blob:">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com http://127.0.0.1:8766 http://localhost:8766; media-src 'self' blob:">
   <title>Canvai</title>
   <link rel="stylesheet" href="style.css?v=__BUILD__">
 </head>
@@ -20,8 +20,10 @@
       <button type="button" id="redo" title="Redo (Shift+Cmd+Z)">Redo</button>
       <button type="button" id="clear">Clear</button>
       <span class="sep"></span>
-      <input type="text" id="style" placeholder="Style (optional): flat icon, line art..." aria-label="Style for the AI version">
-      <button type="button" id="beautify" class="ai-btn">Make it nice</button>
+      <input type="text" id="prompt" placeholder="Make it into... (a person sitting down)" aria-label="What the sketch should become">
+      <button type="button" id="make" class="ai-btn">Make it</button>
+      <button type="button" id="live" class="live-btn" title="Redraw with the local model after every stroke">Live</button>
+      <button type="button" id="shuffle" hidden title="Try a different variation">Shuffle</button>
       <span class="sep"></span>
       <button type="button" id="copy">Copy SVG</button>
       <button type="button" id="download">Download SVG</button>
@@ -35,11 +37,12 @@
     </section>
     <section class="pane out">
       <div class="tabs" role="tablist">
-        <button type="button" role="tab" class="tab active" data-view="sketch">Sketch</button>
-        <button type="button" role="tab" class="tab" data-view="ai" disabled>AI version</button>
+        <button type="button" role="tab" class="tab active" data-view="result">Result</button>
+        <button type="button" role="tab" class="tab" data-view="sketch">Sketch SVG</button>
         <span class="ai-status" id="aiStatus"></span>
       </div>
       <div class="preview" id="preview" aria-label="SVG preview"></div>
+      <div class="history" id="history" hidden></div>
       <pre class="code" id="code"></pre>
     </section>
   </main>

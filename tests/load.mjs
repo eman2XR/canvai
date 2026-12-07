@@ -21,7 +21,11 @@ globalThis.localStorage = { getItem: () => null, setItem() {}, removeItem() {} }
 globalThis.location = { hash: '', pathname: '/', search: '' };
 globalThis.ResizeObserver = class { observe() {} };
 
-const copy = path.join(os.tmpdir(), `canvai-app-${process.pid}.mjs`);
-fs.copyFileSync(new URL('../web/app.js', import.meta.url), copy);
-await import(copy);
+// The page scripts are copied together so app.js can import its modules; query strings are kept by the import.
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'canvai-'));
+for (const f of fs.readdirSync(new URL('../web/', import.meta.url))) {
+  if (f.endsWith('.js')) fs.copyFileSync(new URL(`../web/${f}`, import.meta.url), path.join(dir, f));
+}
+fs.writeFileSync(path.join(dir, 'package.json'), '{ "type": "module" }');
+await import(path.join(dir, 'app.js'));
 console.log('web/app.js loads without throwing');
