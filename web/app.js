@@ -1065,8 +1065,22 @@ document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () 
 // ---------- Live local model ----------
 
 // A sketch-to-image model running on this Mac (local-model/server.py) redraws the sketch after every change.
-// When the page itself comes from the model server (on this Mac or over Wi-Fi), the model is on the same origin.
-const LIVE_URL = location.port === '8766' ? '' : 'http://127.0.0.1:8766';
+// Where the local model server is: the same origin when the page comes from it; otherwise the Mac address saved from a
+// phone link (#mac=https://name.local:8767, printed by start_server.sh --wifi); otherwise this machine.
+const MAC_STORE = 'canvai-mac-url';
+(function readMacFromHash() {
+  const h = new URLSearchParams(location.hash.slice(1));
+  const mac = h.get('mac');
+  if (!mac) return;
+  if (/^https?:\/\/[\w.-]+(:\d+)?$/.test(mac)) lsPut(MAC_STORE, mac);
+  h.delete('mac');
+  const rest = h.toString();
+  history.replaceState(null, '', location.pathname + location.search + (rest ? `#${rest}` : ''));
+})();
+const LIVE_URL = ['8766', '8767'].includes(location.port) ? '' : lsGet(MAC_STORE) || 'http://127.0.0.1:8766';
+const notRunning = () => (LIVE_URL.startsWith('https://')
+  ? `Cannot reach the Mac at ${LIVE_URL}. Start local-model/start_server.sh --wifi on the Mac, on the same Wi-Fi.`
+  : 'Local model server is not running. Start it on the Mac with: local-model/start_server.sh');
 const liveBtn = $('#live');
 const shuffleBtn = $('#shuffle');
 let liveOn = false;
@@ -1118,7 +1132,7 @@ async function liveRedraw() {
     showLiveResult(body.image, body.ms);
     statusLine(`Live: model ${body.ms} ms, round trip ${Math.round(performance.now() - started)} ms`);
   } catch (e) {
-    statusLine(e instanceof TypeError ? 'Local model server is not running. Start it on the Mac with: local-model/start_server.sh' : e.message, true);
+    statusLine(e instanceof TypeError ? notRunning() : e.message, true);
   } finally {
     liveBusy = false;
     liveBtn.classList.remove('busy');
@@ -1132,7 +1146,7 @@ async function setLive(on) {
       const h = await (await fetch(`${LIVE_URL}/health`)).json();
       if (!h.ready) { statusLine(h.error || 'The local model is still loading; try again in a moment.', !!h.error); return; }
     } catch {
-      statusLine('Local model server is not running. Start it on the Mac with: local-model/start_server.sh', true);
+      statusLine(notRunning(), true);
       return;
     }
   }

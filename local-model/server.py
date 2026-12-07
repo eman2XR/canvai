@@ -14,7 +14,7 @@ import io
 import json
 import mimetypes
 import os
-import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -25,6 +25,10 @@ os.environ.setdefault("HF_HUB_OFFLINE", "1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.join(HERE, "img2img-turbo")
 WEB = os.path.realpath(os.path.join(HERE, "..", "web"))
+CERTS = os.path.join(HERE, "certs")
+SITE = "https://eman2xr.github.io/canvai/"
+# Filled in at start: the HTTPS address of this server for the published site, used by the setup page.
+links = {"phone": "", "https": ""}
 sys.path.insert(0, REPO)
 sys.path.insert(0, os.path.join(REPO, "src"))
 
@@ -113,7 +117,19 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0].split("#", 1)[0]
         if path == "/health":
             return self.reply(200, {"ready": state["ready"], "device": state["device"], "error": state["error"]})
+        if path == "/canvai-ca.crt":
+            return self.send_bytes(open(os.path.join(CERTS, "ca.crt"), "rb").read(), "application/x-x509-ca-cert")
+        if path == "/setup":
+            return self.send_bytes(setup_page().encode(), "text/html; charset=utf-8")
         self.serve_file(path)
+
+    def send_bytes(self, data, ctype):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
 
     def serve_file(self, path):
         """Serves the page's files from web/, never anything outside it, and never cached so edits show at once."""
@@ -168,30 +184,91 @@ def main():
     host = "0.0.0.0" if args.wifi else "127.0.0.1"
     httpd = ThreadingHTTPServer((host, args.port), Handler)
     print(f"Canvai on this Mac: http://localhost:{args.port}/", flush=True)
+
     if args.wifi:
-        for url in local_urls(args.port):
-            print(f"Canvai on your phone (same Wi-Fi): {url}", flush=True)
+        name, ip = lan_names()
+        # HTTPS on the next port, so the published (https) site on a phone can reach this server.
+        https_port = args.port + 1
+        try:
+            ensure_certs(name or "localhost", ip or "127.0.0.1")
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(os.path.join(CERTS, "server.pem"), os.path.join(CERTS, "server.key"))
+            httpsd = ThreadingHTTPServer((host, https_port), Handler)
+            httpsd.socket = ctx.wrap_socket(httpsd.socket, server_side=True)
+            threading.Thread(target=httpsd.serve_forever, daemon=True).start()
+            target = name or ip
+            links["https"] = f"https://{target}:{https_port}"
+            links["phone"] = f"{SITE}#mac={links['https']}"
+        except Exception as e:
+            print(f"HTTPS is off ({type(e).__name__}: {e}); the published site cannot reach this Mac from a phone.", flush=True)
+        plain = f"http://{name or ip}:{args.port}"
+        print("", flush=True)
+        print(f"Phone, this page directly (Live works, no voice):  {plain}/", flush=True)
+        if links["phone"]:
+            print(f"Phone, first time only, install the certificate:  {plain}/setup", flush=True)
+            print(f"Phone, the published site with Live and voice:    {links['phone']}", flush=True)
+            print_qr(f"{plain}/setup", "Scan with the iPhone camera to open the setup page:")
+        if ip and not name:
+            print("Note: this Mac has no Bonjour name; if its Wi-Fi address changes, restart this server.", flush=True)
     print("Loading model...", flush=True)
     httpd.serve_forever()
 
 
-def local_urls(port):
-    """Addresses a phone on the same network can use: the Mac's Bonjour name and its Wi-Fi IP."""
-    urls = []
+def lan_names():
+    """The Mac's Bonjour name and its Wi-Fi address (not a VPN address)."""
+    name = ""
+    ip = ""
     try:
-        name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True).stdout.strip()
-        if name:
-            urls.append(f"http://{name}.local:{port}/")
+        n = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True).stdout.strip()
+        name = f"{n}.local" if n else ""
     except OSError:
         pass
+    for iface in ("en0", "en1"):
+        try:
+            ip = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            ip = ""
+        if ip:
+            break
+    return name, ip
+
+
+def ensure_certs(name, ip):
+    """Creates the local certificates on first use, and again when the Mac's name or Wi-Fi address changes."""
+    names_file = os.path.join(CERTS, "server.names")
+    current = open(names_file).read().strip() if os.path.exists(names_file) else ""
+    if current != f"{name} {ip}" or not os.path.exists(os.path.join(CERTS, "server.pem")):
+        subprocess.run([os.path.join(HERE, "make_certs.sh"), name, ip], check=True)
+
+
+def print_qr(url, title):
     try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("10.255.255.255", 1))
-        urls.append(f"http://{s.getsockname()[0]}:{port}/")
-        s.close()
-    except OSError:
-        pass
-    return urls
+        import qrcode
+    except ImportError:
+        return
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(url)
+    print(f"\n{title}", flush=True)
+    qr.print_ascii(invert=True)
+
+
+def setup_page():
+    """One-time phone setup: install and trust the local certificate, then open the published site."""
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Canvai phone setup</title><style>body{{font:16px -apple-system,sans-serif;max-width:560px;margin:24px auto;padding:0 16px;line-height:1.45}}
+a.btn{{display:block;text-align:center;padding:14px;border-radius:12px;background:#0071e3;color:#fff;text-decoration:none;font-weight:600;margin:12px 0}}
+li{{margin:8px 0}} small{{color:#6e6e73}}</style></head><body>
+<h1>Canvai on this phone</h1>
+<p>This lets the published Canvai site on your phone use the drawing model on your Mac. You only do it once.</p>
+<ol>
+<li><a class="btn" href="/canvai-ca.crt">1. Download the certificate</a>Tap <b>Allow</b> when Safari asks.</li>
+<li>Open <b>Settings &gt; General &gt; VPN &amp; Device Management</b>, tap <b>Canvai Local Network CA</b>, then <b>Install</b>.</li>
+<li>Open <b>Settings &gt; General &gt; About &gt; Certificate Trust Settings</b> and turn on <b>Canvai Local Network CA</b>.</li>
+<li><a class="btn" href="{links['phone']}">4. Open Canvai</a>Add it to your Home Screen if you like. Live works whenever your Mac runs <code>start_server.sh --wifi</code>.</li>
+</ol>
+<p><small>The certificate only works for addresses on your local network (.local names and private IPs), so it cannot be used to
+impersonate real websites. Remove it any time in VPN &amp; Device Management.</small></p>
+</body></html>"""
 
 
 if __name__ == "__main__":

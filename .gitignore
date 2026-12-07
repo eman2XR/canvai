@@ -5,3 +5,4 @@ local-model/.venv/
 local-model/out/
 local-model/img2img-turbo/
 __pycache__/
+local-model/certs/
