@@ -86,10 +86,23 @@ function toSVG() {
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" fill="none" stroke-linecap="round" stroke-linejoin="round">\n${body}\n</svg>`;
 }
 
-function updateSVG() {
-  const svg = toSVG();
+// The right pane shows either the raw strokes ('sketch') or the latest AI redraw ('ai').
+let view = 'sketch';
+let aiSVG = '';
+const currentSVG = () => (view === 'ai' && aiSVG ? aiSVG : toSVG());
+
+function showView() {
+  const svg = currentSVG();
   preview.innerHTML = svg;
   code.textContent = svg;
+  document.querySelectorAll('.tab').forEach((t) => {
+    t.classList.toggle('active', t.dataset.view === view);
+    if (t.dataset.view === 'ai') t.disabled = !aiSVG;
+  });
+}
+
+function updateSVG() {
+  if (view === 'sketch') showView();
   scheduleSnapshot();
 }
 
@@ -221,7 +234,7 @@ $('#clear').addEventListener('click', clearAll);
 $('#copy').addEventListener('click', async () => {
   const btn = $('#copy');
   try {
-    await navigator.clipboard.writeText(toSVG());
+    await navigator.clipboard.writeText(currentSVG());
     btn.textContent = 'Copied';
   } catch {
     btn.textContent = 'Copy failed';
@@ -230,10 +243,10 @@ $('#copy').addEventListener('click', async () => {
 });
 
 $('#download').addEventListener('click', () => {
-  const url = URL.createObjectURL(new Blob([toSVG()], { type: 'image/svg+xml' }));
+  const url = URL.createObjectURL(new Blob([currentSVG()], { type: 'image/svg+xml' }));
   const a = document.createElement('a');
   a.href = url;
-  a.download = `drawing-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.svg`;
+  a.download = `${view === 'ai' ? 'ai-' : ''}drawing-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.svg`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
@@ -248,7 +261,6 @@ document.addEventListener('keydown', (ev) => {
   else if (!mod && ev.key === 'e') setTool('eraser');
 });
 
-updateSVG();
 
 // ---------- Gemini key ----------
 
@@ -339,7 +351,17 @@ const RULES = `You are a friendly creative partner looking at a drawing canvas w
 - Keep answers short and conversational (one to three sentences) unless asked for more.
 - Comment on, guess, or help improve the drawing when asked. If they ask what you see, describe it plainly.
 - Do not describe every frame unprompted; speak when the user talks to you or asks a question.
-- If you are not sure what something is, say so and guess.`;
+- If you are not sure what something is, say so and guess.
+- When the user asks to clean up, redraw, polish, vectorize or make the drawing nice (optionally in a style), call beautify_drawing with the style they asked for. It takes about half a minute; say briefly that you are on it, and tell them when it is done.`;
+
+const BEAUTIFY_TOOL = {
+  name: 'beautify_drawing',
+  description: 'Redraws the rough sketch on the canvas as a clean, polished SVG illustration, shown in the AI version tab.',
+  parameters: {
+    type: 'OBJECT',
+    properties: { style: { type: 'STRING', description: 'Optional style, for example "flat icon", "line art", "colorful cartoon", "technical diagram".' } },
+  },
+};
 
 const panel = $('#talkPanel');
 const talkBtn = $('#talk');
@@ -386,9 +408,9 @@ function toPcm16(samples, rate) {
   return new Uint8Array(out.buffer);
 }
 
-// Renders the strokes on white at up to 768 px and returns base64 JPEG.
-function snapshot() {
-  const scale = Math.min(1, 768 / Math.max(size.w, size.h, 1));
+// Renders the strokes on white at up to maxSide px and returns base64 JPEG.
+function snapshot(maxSide = 768) {
+  const scale = Math.min(1, maxSide / Math.max(size.w, size.h, 1));
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(size.w * scale));
   c.height = Math.max(1, Math.round(size.h * scale));
@@ -439,6 +461,9 @@ async function connect(key) {
     },
     image(b64) {
       send({ realtimeInput: { video: { data: b64, mimeType: 'image/jpeg' } } });
+    },
+    toolResponse(id, name, response) {
+      send({ toolResponse: { functionResponses: [{ id, name, response }] } });
     },
     close() {
       session.closing = true;
@@ -500,6 +525,7 @@ async function connect(key) {
         systemInstruction: { parts: [{ text: RULES }] },
         inputAudioTranscription: {},
         outputAudioTranscription: {},
+        tools: [{ functionDeclarations: [BEAUTIFY_TOOL] }],
       },
     });
   };
@@ -511,6 +537,20 @@ async function connect(key) {
       session.image(snapshot());
       startMic();
       note('Connected. Draw and talk; Gemini sees the canvas.');
+      return;
+    }
+    if (msg.toolCall) {
+      for (const fc of msg.toolCall.functionCalls || []) {
+        if (fc.name !== BEAUTIFY_TOOL.name) {
+          session.toolResponse(fc.id, fc.name, { error: 'Unknown tool' });
+          continue;
+        }
+        note(`Gemini is redrawing the sketch${fc.args?.style ? ` (${fc.args.style})` : ''}...`);
+        beautify(fc.args?.style || '').then(
+          (title) => session.toolResponse(fc.id, fc.name, { result: `Done. The clean SVG is now shown in the AI version tab. It depicts: ${title || 'the sketch'}.` }),
+          (e) => session.toolResponse(fc.id, fc.name, { error: e.message }),
+        );
+      }
       return;
     }
     const sc = msg.serverContent;
@@ -573,3 +613,132 @@ $('#talkForm').addEventListener('submit', (ev) => {
   closeLine();
   live.text(t);
 });
+
+// ---------- AI redraw ----------
+
+// Picks the strongest text-and-vision model the key can use for generateContent: highest version, Pro over Flash.
+const SVG_MODEL_STORE = 'canvai-svg-model';
+async function findSvgModel(key) {
+  const res = await fetch(`https://${HOST}/v1beta/models?pageSize=200`, { headers: { 'x-goog-api-key': key } });
+  if (!res.ok) throw new Error(res.status === 400 || res.status === 403 ? 'Gemini did not accept this key.' : `Gemini answered ${res.status}.`);
+  const models = ((await res.json()).models || [])
+    .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
+    .map((m) => m.name.replace(/^models\//, ''))
+    .filter((n) => /^gemini-\d/.test(n) && !/(live|tts|image|audio|embed|lite|robotics|computer|nano|thinking-exp)/.test(n));
+  if (!models.length) throw new Error('This key has no suitable Gemini model.');
+  const score = (n) => {
+    const v = parseFloat(n.match(/^gemini-(\d+(?:\.\d+)?)/)[1]);
+    return v * 100 + (/pro/.test(n) ? 20 : /flash/.test(n) ? 10 : 0) + (/preview|exp/.test(n) ? 0 : 1) - (/-\d{2}-\d{2}$|-\d{3}$/.test(n) ? 0.5 : 0);
+  };
+  models.sort((a, b) => score(b) - score(a));
+  return models[0];
+}
+
+// Removes anything executable or external from model-written SVG before it is shown.
+function sanitizeSVG(text) {
+  const m = text.match(/<svg[\s\S]*<\/svg>/i);
+  if (!m) throw new Error('Gemini did not return an SVG.');
+  const doc = new DOMParser().parseFromString(m[0], 'image/svg+xml');
+  if (doc.querySelector('parsererror')) throw new Error('Gemini returned SVG that does not parse. Try again.');
+  doc.querySelectorAll('script, foreignObject, iframe, object, embed, audio, video').forEach((n) => n.remove());
+  for (const el of doc.querySelectorAll('*')) {
+    for (const a of [...el.attributes]) {
+      const v = a.value.trim().toLowerCase();
+      if (a.name.toLowerCase().startsWith('on')) el.removeAttribute(a.name);
+      else if (/href$/i.test(a.name) && !v.startsWith('#')) el.removeAttribute(a.name);
+      else if (/url\(\s*['"]?(?!#)/i.test(v)) el.removeAttribute(a.name);
+    }
+  }
+  const svg = doc.documentElement;
+  svg.setAttribute('viewBox', svg.getAttribute('viewBox') || `0 0 ${size.w} ${size.h}`);
+  svg.setAttribute('width', size.w);
+  svg.setAttribute('height', size.h);
+  return { svg: new XMLSerializer().serializeToString(svg), title: svg.querySelector('title')?.textContent?.trim() || '' };
+}
+
+function beautifyPrompt(style) {
+  const w = size.w;
+  const h = size.h;
+  return `You are an expert vector illustrator. The image is a rough hand-drawn sketch on a ${w}x${h} canvas, and below is the same sketch as raw SVG strokes with exact coordinates.
+
+Redraw it as a clean, polished SVG:
+- Work out what each part of the sketch depicts and draw that thing well, as a skilled illustrator would.
+- Keep the composition: same objects in the same places at about the same sizes, so the result lines up with the sketch.
+- Straighten lines that are meant to be straight; make intended circles, ellipses, rectangles, arrows and polygons geometrically clean; close shapes that are meant to be closed; make symmetric things symmetric.
+- Turn handwritten words into <text> with a clean system font (font-family="-apple-system, Helvetica, Arial, sans-serif").
+- Use a consistent stroke weight and a small, harmonious palette; add fills where they help. Keep the background transparent.
+- Style: ${style || 'clean, modern flat illustration'}.
+
+Technical rules: root element <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">. First child: <title> with a short description of what it shows. Use only shapes, paths, text, groups, gradients, defs and clip paths. No scripts, no foreignObject, no external images, links or fonts. Group logical parts with <g> and give them descriptive ids. Output only the SVG, no explanation, no markdown fence.
+
+Rough sketch strokes:
+${toSVG()}`;
+}
+
+const aiStatus = $('#aiStatus');
+const beautifyBtn = $('#beautify');
+let beautifying = null;
+
+async function beautify(style) {
+  if (beautifying) return beautifying;
+  beautifying = (async () => {
+    if (!strokes.length) throw new Error('Draw something first.');
+    let key = storedKey();
+    if (!key) key = await askForKey();
+    if (!key) throw new Error('No Gemini key.');
+    beautifyBtn.disabled = true;
+    aiStatus.classList.remove('err');
+    const started = Date.now();
+    const tick = setInterval(() => (aiStatus.textContent = `Redrawing... ${Math.round((Date.now() - started) / 1000)}s`), 500);
+    try {
+      let model = lsGet(SVG_MODEL_STORE);
+      if (!model) {
+        model = await findSvgModel(key);
+        lsPut(SVG_MODEL_STORE, model);
+      }
+      const body = {
+        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data: snapshot(1024) } }, { text: beautifyPrompt(style) }] }],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 32768 },
+      };
+      const res = await fetch(`https://${HOST}/v1beta/models/${model}:generateContent`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        if (res.status === 404) lsPut(SVG_MODEL_STORE, '');
+        const detail = await res.json().catch(() => ({}));
+        throw new Error(detail.error?.message || `Gemini answered ${res.status}.`);
+      }
+      const data = await res.json();
+      const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+      const { svg, title } = sanitizeSVG(text);
+      aiSVG = svg;
+      view = 'ai';
+      showView();
+      aiStatus.textContent = `${title || 'Done'} (${model}, ${Math.round((Date.now() - started) / 1000)}s)`;
+      return title;
+    } catch (e) {
+      aiStatus.classList.add('err');
+      aiStatus.textContent = e.message;
+      throw e;
+    } finally {
+      clearInterval(tick);
+      beautifyBtn.disabled = false;
+    }
+  })();
+  try {
+    return await beautifying;
+  } finally {
+    beautifying = null;
+  }
+}
+
+beautifyBtn.addEventListener('click', () => beautify($('#style').value.trim()).catch(() => {}));
+$('#style').addEventListener('keydown', (ev) => ev.key === 'Enter' && beautifyBtn.click());
+document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => {
+  view = t.dataset.view;
+  showView();
+}));
+
+showView();

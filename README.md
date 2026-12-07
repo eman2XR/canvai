@@ -1,6 +1,6 @@
 # Canvai
 
-Draw on a canvas; every stroke is kept as a vector path and shown live as SVG (copy or download it). Talk to Gemini Live at the same time: it hears you and sees the canvas each time it changes.
+Draw on a canvas; every stroke is kept as a vector path and shown live as SVG. Press **Make it nice** (with an optional style) and Gemini redraws the rough sketch as a clean SVG in the same layout, shown in the AI version tab; copy or download either version. Talk to Gemini Live at the same time: it hears you, sees the canvas, and can run the redraw when you ask it to.
 
 Site: https://eman2xr.github.io/canvai/
 
