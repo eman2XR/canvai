@@ -292,6 +292,14 @@ function storedKey() {
 })();
 
 const HOST = 'generativelanguage.googleapis.com';
+
+// Models that are listed for the key but refused when used (retired or closed to new users) are remembered and skipped.
+const BAD_MODELS_STORE = 'canvai-bad-models';
+const badModels = () => { try { return JSON.parse(lsGet(BAD_MODELS_STORE) || '[]'); } catch { return []; } };
+const markBad = (m) => lsPut(BAD_MODELS_STORE, JSON.stringify([...new Set([...badModels(), m])]));
+// Reads a replacement such as "use models/gemini-4-carbon" from a Gemini error message.
+const suggestedModel = (msg) => (String(msg).match(/use\s+models\/([\w.-]+)/i) || [])[1] || '';
+const refusedModel = (status, msg) => status === 404 || /no longer available|not found|deprecated|not supported/i.test(msg);
 const SOCKET = `wss://${HOST}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent`;
 
 // Returns the newest model that supports live conversation, preferring native audio.
@@ -303,7 +311,8 @@ async function findModel(key) {
     throw new Error('Gemini could not be reached.');
   }
   if (!res.ok) throw new Error(res.status === 400 || res.status === 403 ? 'Gemini did not accept this key.' : `Gemini answered ${res.status}.`);
-  const models = ((await res.json()).models || []).filter((m) => (m.supportedGenerationMethods || []).includes('bidiGenerateContent'));
+  const bad = badModels();
+  const models = ((await res.json()).models || []).filter((m) => (m.supportedGenerationMethods || []).includes('bidiGenerateContent') && !bad.includes(m.name.replace(/^models\//, '')));
   if (!models.length) throw new Error('This key has no live-conversation model.');
   const rank = (m) => (/native-audio/.test(m.name) ? 2 : 0) + (/preview/.test(m.name) ? 0 : 1);
   models.sort((a, b) => rank(b) - rank(a) || b.name.localeCompare(a.name));
@@ -566,6 +575,12 @@ async function connect(key) {
   ws.onclose = (ev) => {
     if (!session.ready) {
       lsPut(MODEL_STORE, '');
+      if (refusedModel(0, ev.reason)) {
+        markBad(model);
+        const next = suggestedModel(ev.reason);
+        if (next) lsPut(MODEL_STORE, next);
+        note('That model is no longer available; press Talk to Gemini again to use another one.');
+      }
       setStatus('Not connected');
       note(ev.reason || 'Gemini closed the connection. Check the key.');
     } else if (!session.closing) {
@@ -624,14 +639,15 @@ async function findSvgModel(key) {
   const models = ((await res.json()).models || [])
     .filter((m) => (m.supportedGenerationMethods || []).includes('generateContent'))
     .map((m) => m.name.replace(/^models\//, ''))
-    .filter((n) => /^gemini-\d/.test(n) && !/(live|tts|image|audio|embed|lite|robotics|computer|nano|thinking-exp)/.test(n));
+    .filter((n) => /^gemini-\d/.test(n) && !/(live|tts|image|audio|embed|lite|robotics|computer|nano|thinking-exp)/.test(n))
+    .filter((n) => !badModels().includes(n));
   if (!models.length) throw new Error('This key has no suitable Gemini model.');
   const score = (n) => {
     const v = parseFloat(n.match(/^gemini-(\d+(?:\.\d+)?)/)[1]);
     return v * 100 + (/pro/.test(n) ? 20 : /flash/.test(n) ? 10 : 0) + (/preview|exp/.test(n) ? 0 : 1) - (/-\d{2}-\d{2}$|-\d{3}$/.test(n) ? 0.5 : 0);
   };
   models.sort((a, b) => score(b) - score(a));
-  return models[0];
+  return models;
 }
 
 // Removes anything executable or external from model-written SVG before it is shown.
@@ -697,26 +713,36 @@ async function beautify(style) {
     const started = Date.now();
     const tick = setInterval(() => (aiStatus.textContent = `Redrawing... ${Math.round((Date.now() - started) / 1000)}s`), 500);
     try {
-      let model = lsGet(SVG_MODEL_STORE);
-      if (!model) {
-        model = await findSvgModel(key);
-        lsPut(SVG_MODEL_STORE, model);
-      }
       const body = {
         contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data: snapshot(1024) } }, { text: beautifyPrompt(style) }] }],
         generationConfig: { temperature: 0.4, maxOutputTokens: 32768 },
       };
-      const res = await fetch(`https://${HOST}/v1beta/models/${model}:generateContent`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        if (res.status === 404) lsPut(SVG_MODEL_STORE, '');
-        const detail = await res.json().catch(() => ({}));
-        throw new Error(detail.error?.message || `Gemini answered ${res.status}.`);
+      const saved = lsGet(SVG_MODEL_STORE);
+      let queue = saved && !badModels().includes(saved) ? [saved] : await findSvgModel(key);
+      let model = '';
+      let data = null;
+      for (let attempt = 0; attempt < 4 && queue.length; attempt++) {
+        model = queue.shift();
+        const res = await fetch(`https://${HOST}/v1beta/models/${model}:generateContent`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+          body: JSON.stringify(body),
+        });
+        if (res.ok) {
+          data = await res.json();
+          lsPut(SVG_MODEL_STORE, model);
+          break;
+        }
+        const msg = (await res.json().catch(() => ({}))).error?.message || `Gemini answered ${res.status}.`;
+        if (!refusedModel(res.status, msg)) throw new Error(msg);
+        markBad(model);
+        lsPut(SVG_MODEL_STORE, '');
+        aiStatus.textContent = `${model} is unavailable, trying another model...`;
+        const next = suggestedModel(msg);
+        if (!queue.length) queue = await findSvgModel(key);
+        queue = [...new Set([next, ...queue].filter((m) => m && !badModels().includes(m)))];
       }
-      const data = await res.json();
+      if (!data) throw new Error('No Gemini model on this key accepted the request.');
       const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
       const { svg, title } = sanitizeSVG(text);
       aiSVG = svg;
