@@ -806,7 +806,8 @@ async function beautify(style) {
       let queue = saved && !badModels().includes(saved) ? [saved] : await findSvgModel(key);
       let model = '';
       let text = null;
-      for (let attempt = 0; attempt < 6 && queue.length; attempt++) {
+      const retried = new Set();
+      for (let attempt = 0; attempt < 8 && queue.length; attempt++) {
         model = queue.shift();
         const r = await streamSVG(model, key, parts, onText);
         if (r.ok) {
@@ -815,6 +816,20 @@ async function beautify(style) {
           break;
         }
         const { status, msg } = r;
+        // A busy model (503, high demand) is retried once after a pause, then another model is tried; it is not skipped later.
+        const busy = status === 503 || /high demand|overloaded|unavailable/i.test(msg);
+        if (busy) {
+          if (!retried.has(model)) {
+            retried.add(model);
+            queue.unshift(model);
+            aiStatus.textContent = `${model} is busy, retrying...`;
+            await new Promise((r2) => setTimeout(r2, 2000));
+          } else {
+            if (!queue.length) queue = (await findSvgModel(key)).filter((m) => !retried.has(m));
+            if (!queue.length) throw new Error(msg);
+          }
+          continue;
+        }
         const zero = noQuota(status, msg);
         if (!zero && status !== 429 && !refusedModel(status, msg)) throw new Error(msg);
         lsPut(SVG_MODEL_STORE, '');
