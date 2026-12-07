@@ -698,45 +698,93 @@ const THINKING_STORE = 'canvai-thinking';
 const thinkingFor = (m) => { try { return JSON.parse(lsGet(THINKING_STORE) || '{}')[m] || 0; } catch { return 0; } };
 const setThinkingFor = (m, i) => { let all = {}; try { all = JSON.parse(lsGet(THINKING_STORE) || '{}'); } catch {} lsPut(THINKING_STORE, JSON.stringify({ ...all, [m]: i })); };
 
-// Streams one generateContent call, passing the answer text so far to onText. Resolves to { ok, status, msg, text }.
-async function streamSVG(model, key, parts, onText) {
+// Timestamped steps of the current redraw, shown in the code pane when it fails and logged to the console.
+let redrawLog = [];
+let redrawStart = 0;
+function rlog(msg) {
+  const line = `${((Date.now() - redrawStart) / 1000).toFixed(1)}s  ${msg}`;
+  redrawLog.push(line);
+  console.log(`[canvai] ${line}`);
+}
+
+const parseChunk = (chunk) => (chunk.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+const usageLine = (u) => (u ? `tokens: in ${u.promptTokenCount ?? '?'}, thinking ${u.thoughtsTokenCount ?? 0}, out ${u.candidatesTokenCount ?? '?'}` : 'no usage reported');
+
+// Runs one generateContent call, streamed or not, passing the answer text so far to onText.
+// Resolves to { ok, text } or { ok: false, status, msg }; status 0 means the connection itself failed.
+async function streamSVG(model, key, parts, onText, stream = true) {
   for (let t = thinkingFor(model); t < THINKING.length; t++) {
     const generationConfig = { temperature: 0.4, maxOutputTokens: 32768 };
     if (THINKING[t]) generationConfig.thinkingConfig = THINKING[t];
-    const res = await fetch(`https://${HOST}/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
-    });
+    rlog(`${model} ${stream ? 'streaming' : 'single request'}, thinking ${JSON.stringify(THINKING[t])}`);
+    let res;
+    try {
+      res = await fetch(`https://${HOST}/v1beta/models/${model}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+        body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
+      });
+    } catch (e) {
+      rlog(`connection failed before a response: ${e.message}`);
+      return { ok: false, status: 0, msg: `Connection failed: ${e.message}` };
+    }
+    rlog(`HTTP ${res.status}`);
     if (!res.ok) {
       const msg = (await res.json().catch(() => ({}))).error?.message || `Gemini answered ${res.status}.`;
+      rlog(`error: ${msg.slice(0, 200)}`);
       if (res.status === 400 && /thinking/i.test(msg)) continue;
       return { ok: false, status: res.status, msg };
     }
     setThinkingFor(model, t);
+    if (!stream) {
+      try {
+        const data = await res.json();
+        rlog(`answer received, ${usageLine(data.usageMetadata)}`);
+        const text = parseChunk(data);
+        onText(text);
+        return { ok: true, text };
+      } catch (e) {
+        rlog(`connection failed while receiving: ${e.message}`);
+        return { ok: false, status: 0, msg: `Connection failed: ${e.message}` };
+      }
+    }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = '';
     let text = '';
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
-      let nl;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line.startsWith('data:')) continue;
-        let chunk;
-        try { chunk = JSON.parse(line.slice(5)); } catch { continue; }
-        if (chunk.error) throw new Error(chunk.error.message || 'Gemini stopped with an error.');
-        const add = (chunk.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
-        if (add) {
-          text += add;
-          onText(text);
+    let usage = null;
+    let chunks = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line.startsWith('data:')) continue;
+          let chunk;
+          try { chunk = JSON.parse(line.slice(5)); } catch { continue; }
+          if (chunk.error) {
+            rlog(`error in stream: ${chunk.error.message}`);
+            return { ok: false, status: chunk.error.code || 500, msg: chunk.error.message || 'Gemini stopped with an error.' };
+          }
+          if (!chunks++) rlog('first data');
+          usage = chunk.usageMetadata || usage;
+          const add = parseChunk(chunk);
+          if (add) {
+            if (!text) rlog('first text');
+            text += add;
+            onText(text);
+          }
         }
       }
+    } catch (e) {
+      rlog(`connection dropped after ${text.length} characters: ${e.message}`);
+      return { ok: false, status: 0, msg: `Connection dropped: ${e.message}` };
     }
+    rlog(`stream finished, ${text.length} characters, ${usageLine(usage)}`);
     return { ok: true, text };
   }
   return { ok: false, status: 400, msg: 'Gemini refused every thinking setting.' };
@@ -780,6 +828,8 @@ async function beautify(style) {
     beautifyBtn.disabled = true;
     aiStatus.classList.remove('err');
     const started = Date.now();
+    redrawStart = started;
+    redrawLog = [];
     const secs = () => ((Date.now() - started) / 1000).toFixed(1);
     let firstAt = '';
     const tick = setInterval(() => (aiStatus.textContent = firstAt ? `Drawing... ${secs()}s` : `Thinking... ${secs()}s`), 250);
@@ -807,15 +857,23 @@ async function beautify(style) {
       let model = '';
       let text = null;
       const retried = new Set();
+      const noStream = new Set();
       for (let attempt = 0; attempt < 8 && queue.length; attempt++) {
         model = queue.shift();
-        const r = await streamSVG(model, key, parts, onText);
+        const r = await streamSVG(model, key, parts, onText, !noStream.has(model));
         if (r.ok) {
           text = r.text;
           lsPut(SVG_MODEL_STORE, model);
           break;
         }
         const { status, msg } = r;
+        if (status === 0 && !noStream.has(model)) {
+          noStream.add(model);
+          queue.unshift(model);
+          aiStatus.textContent = 'Connection dropped, retrying without streaming...';
+          continue;
+        }
+        if (status === 0) throw new Error(msg);
         // A busy model (503, high demand) is retried once after a pause, then another model is tried; it is not skipped later.
         const busy = status === 503 || /high demand|overloaded|unavailable/i.test(msg);
         if (busy) {
@@ -846,11 +904,15 @@ async function beautify(style) {
       aiSVG = svg;
       view = 'ai';
       showView();
+      rlog('done');
       aiStatus.textContent = `${title || 'Done'} (${model}: first shapes ${firstAt || secs()}s, done ${secs()}s)`;
+      aiStatus.title = redrawLog.join('\n');
       return title;
     } catch (e) {
       if (!aiSVG) view = 'sketch';
       showView();
+      rlog(`failed: ${e.message}`);
+      code.textContent = `Redraw log:\n${redrawLog.join('\n')}`;
       aiStatus.classList.add('err');
       aiStatus.textContent = e.message;
       throw e;
