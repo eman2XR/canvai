@@ -655,13 +655,9 @@ async function findSvgModel(key) {
 }
 
 // Removes anything executable or external from model-written SVG before it is shown.
-function sanitizeSVG(text) {
-  const m = text.match(/<svg[\s\S]*<\/svg>/i);
-  if (!m) throw new Error('Gemini did not return an SVG.');
-  const doc = new DOMParser().parseFromString(m[0], 'image/svg+xml');
-  if (doc.querySelector('parsererror')) throw new Error('Gemini returned SVG that does not parse. Try again.');
-  doc.querySelectorAll('script, foreignObject, iframe, object, embed, audio, video').forEach((n) => n.remove());
-  for (const el of doc.querySelectorAll('*')) {
+function cleanTree(svg) {
+  svg.querySelectorAll('script, foreignObject, iframe, object, embed, audio, video').forEach((n) => n.remove());
+  for (const el of [svg, ...svg.querySelectorAll('*')]) {
     for (const a of [...el.attributes]) {
       const v = a.value.trim().toLowerCase();
       if (a.name.toLowerCase().startsWith('on')) el.removeAttribute(a.name);
@@ -669,11 +665,81 @@ function sanitizeSVG(text) {
       else if (/url\(\s*['"]?(?!#)/i.test(v)) el.removeAttribute(a.name);
     }
   }
-  const svg = doc.documentElement;
   svg.setAttribute('viewBox', svg.getAttribute('viewBox') || `0 0 ${size.w} ${size.h}`);
   svg.setAttribute('width', size.w);
   svg.setAttribute('height', size.h);
+  return svg;
+}
+
+function sanitizeSVG(text) {
+  const m = text.match(/<svg[\s\S]*<\/svg>/i);
+  if (!m) throw new Error('Gemini did not return an SVG.');
+  const doc = new DOMParser().parseFromString(m[0], 'image/svg+xml');
+  if (doc.querySelector('parsererror')) throw new Error('Gemini returned SVG that does not parse. Try again.');
+  const svg = cleanTree(doc.documentElement);
   return { svg: new XMLSerializer().serializeToString(svg), title: svg.querySelector('title')?.textContent?.trim() || '' };
+}
+
+// Renders an unfinished SVG while it streams in: cuts at the last complete tag and lets the forgiving HTML parser
+// close whatever is still open. Returns the markup and how many drawable elements it has so far.
+function partialSVG(text) {
+  const at = text.search(/<svg[\s>]/i);
+  const cut = text.lastIndexOf('>');
+  if (at < 0 || cut < at) return null;
+  const svg = new DOMParser().parseFromString(text.slice(at, cut + 1), 'text/html').querySelector('svg');
+  if (!svg) return null;
+  cleanTree(svg);
+  return { svg: svg.outerHTML, shapes: svg.querySelectorAll('path, circle, ellipse, rect, line, polyline, polygon, text').length };
+}
+
+// Ways to ask for little or no thinking; model generations accept different ones. The first a model accepts is kept.
+const THINKING = [{ thinkingLevel: 'minimal' }, { thinkingLevel: 'low' }, { thinkingBudget: 0 }, null];
+const THINKING_STORE = 'canvai-thinking';
+const thinkingFor = (m) => { try { return JSON.parse(lsGet(THINKING_STORE) || '{}')[m] || 0; } catch { return 0; } };
+const setThinkingFor = (m, i) => { let all = {}; try { all = JSON.parse(lsGet(THINKING_STORE) || '{}'); } catch {} lsPut(THINKING_STORE, JSON.stringify({ ...all, [m]: i })); };
+
+// Streams one generateContent call, passing the answer text so far to onText. Resolves to { ok, status, msg, text }.
+async function streamSVG(model, key, parts, onText) {
+  for (let t = thinkingFor(model); t < THINKING.length; t++) {
+    const generationConfig = { temperature: 0.4, maxOutputTokens: 32768 };
+    if (THINKING[t]) generationConfig.thinkingConfig = THINKING[t];
+    const res = await fetch(`https://${HOST}/v1beta/models/${model}:streamGenerateContent?alt=sse`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({ contents: [{ role: 'user', parts }], generationConfig }),
+    });
+    if (!res.ok) {
+      const msg = (await res.json().catch(() => ({}))).error?.message || `Gemini answered ${res.status}.`;
+      if (res.status === 400 && /thinking/i.test(msg)) continue;
+      return { ok: false, status: res.status, msg };
+    }
+    setThinkingFor(model, t);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    let text = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue;
+        let chunk;
+        try { chunk = JSON.parse(line.slice(5)); } catch { continue; }
+        if (chunk.error) throw new Error(chunk.error.message || 'Gemini stopped with an error.');
+        const add = (chunk.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+        if (add) {
+          text += add;
+          onText(text);
+        }
+      }
+    }
+    return { ok: true, text };
+  }
+  return { ok: false, status: 400, msg: 'Gemini refused every thinking setting.' };
 }
 
 function beautifyPrompt(style) {
@@ -689,7 +755,7 @@ Redraw it as a clean, polished SVG:
 - Use a consistent stroke weight and a small, harmonious palette; add fills where they help. Keep the background transparent.
 - Style: ${style || 'clean, modern flat illustration'}.
 
-Technical rules: root element <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">. First child: <title> with a short description of what it shows. Use only shapes, paths, text, groups, gradients, defs and clip paths. No scripts, no foreignObject, no external images, links or fonts. Group logical parts with <g> and give them descriptive ids. Output only the SVG, no explanation, no markdown fence.
+Technical rules: root element <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${w} ${h}">. First child: <title> with a short description of what it shows. Use only shapes, paths, text, groups, gradients, defs and clip paths. No scripts, no foreignObject, no external images, links or fonts. Keep the markup compact so it is quick to write: integer coordinates, no comments, no unneeded groups, defs or attributes; short ids on groups for logical parts. Output only the SVG, no explanation, no markdown fence.
 
 Rough sketch strokes:
 ${toSVG()}`;
@@ -713,51 +779,63 @@ async function beautify(style) {
     if (!key) fail('A Gemini key is needed for the AI version.');
     beautifyBtn.disabled = true;
     aiStatus.classList.remove('err');
-    aiStatus.textContent = 'Redrawing...';
     const started = Date.now();
-    const tick = setInterval(() => (aiStatus.textContent = `Redrawing... ${Math.round((Date.now() - started) / 1000)}s`), 500);
+    const secs = () => ((Date.now() - started) / 1000).toFixed(1);
+    let firstAt = '';
+    const tick = setInterval(() => (aiStatus.textContent = firstAt ? `Drawing... ${secs()}s` : `Thinking... ${secs()}s`), 250);
+    let lastPaint = 0;
+    // Shows the SVG as it arrives, at most a few times a second.
+    const onText = (text) => {
+      code.textContent = text;
+      const now = Date.now();
+      if (now - lastPaint < 150) return;
+      lastPaint = now;
+      const part = partialSVG(text);
+      if (!part || !part.shapes) return;
+      if (!firstAt) firstAt = secs();
+      view = 'ai';
+      preview.innerHTML = part.svg;
+      document.querySelectorAll('.tab').forEach((t) => {
+        t.classList.toggle('active', t.dataset.view === 'ai');
+        if (t.dataset.view === 'ai') t.disabled = false;
+      });
+    };
     try {
-      const body = {
-        contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'image/jpeg', data: snapshot(1024) } }, { text: beautifyPrompt(style) }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 32768 },
-      };
+      const parts = [{ inlineData: { mimeType: 'image/jpeg', data: snapshot(1024) } }, { text: beautifyPrompt(style) }];
       const saved = lsGet(SVG_MODEL_STORE);
       let queue = saved && !badModels().includes(saved) ? [saved] : await findSvgModel(key);
       let model = '';
-      let data = null;
+      let text = null;
       for (let attempt = 0; attempt < 6 && queue.length; attempt++) {
         model = queue.shift();
-        const res = await fetch(`https://${HOST}/v1beta/models/${model}:generateContent`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-          body: JSON.stringify(body),
-        });
-        if (res.ok) {
-          data = await res.json();
+        const r = await streamSVG(model, key, parts, onText);
+        if (r.ok) {
+          text = r.text;
           lsPut(SVG_MODEL_STORE, model);
           break;
         }
-        const msg = (await res.json().catch(() => ({}))).error?.message || `Gemini answered ${res.status}.`;
-        const zero = noQuota(res.status, msg);
-        if (!zero && res.status !== 429 && !refusedModel(res.status, msg)) throw new Error(msg);
+        const { status, msg } = r;
+        const zero = noQuota(status, msg);
+        if (!zero && status !== 429 && !refusedModel(status, msg)) throw new Error(msg);
         lsPut(SVG_MODEL_STORE, '');
-        if (zero || res.status !== 429) markBad(model, zero ? 1 : 30);
+        if (zero || status !== 429) markBad(model, zero ? 1 : 30);
         if (!queue.length) queue = await findSvgModel(key);
         // No quota on a Pro model usually means a free-tier key, so the other Pro models are skipped too.
         if (zero && /pro/.test(model)) queue = queue.filter((m) => !/pro/.test(m));
-        const next = zero || res.status === 429 ? '' : suggestedModel(msg);
+        const next = zero || status === 429 ? '' : suggestedModel(msg);
         queue = [...new Set([next, ...queue].filter((m) => m && m !== model && !badModels().includes(m)))];
         if (!queue.length) throw new Error(msg);
       }
-      if (!data) throw new Error('No Gemini model on this key accepted the request.');
-      const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+      if (text === null) throw new Error('No Gemini model on this key accepted the request.');
       const { svg, title } = sanitizeSVG(text);
       aiSVG = svg;
       view = 'ai';
       showView();
-      aiStatus.textContent = `${title || 'Done'} (${model}, ${Math.round((Date.now() - started) / 1000)}s)`;
+      aiStatus.textContent = `${title || 'Done'} (${model}: first shapes ${firstAt || secs()}s, done ${secs()}s)`;
       return title;
     } catch (e) {
+      if (!aiSVG) view = 'sketch';
+      showView();
       aiStatus.classList.add('err');
       aiStatus.textContent = e.message;
       throw e;
