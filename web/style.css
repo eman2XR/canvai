@@ -82,3 +82,5 @@ dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12
 @media (max-width: 800px) {
   main { grid-template-columns: 1fr; grid-template-rows: 1.4fr 1fr; }
 }
+
+[hidden] { display: none !important; }

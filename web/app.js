@@ -494,7 +494,7 @@ async function connect(key) {
     setStatus('Allow the microphone, or type');
     try {
       mic = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
-      await ac.audioWorklet.addModule('pcm-capture.js');
+      await ac.audioWorklet.addModule(`pcm-capture.js${new URL(import.meta.url).search}`);
       const node = new AudioWorkletNode(ac, 'canvai-capture');
       ac.createMediaStreamSource(mic).connect(node);
       let chunks = [];
@@ -682,12 +682,18 @@ let beautifying = null;
 async function beautify(style) {
   if (beautifying) return beautifying;
   beautifying = (async () => {
-    if (!strokes.length) throw new Error('Draw something first.');
+    const fail = (msg) => {
+      aiStatus.classList.add('err');
+      aiStatus.textContent = msg;
+      throw new Error(msg);
+    };
+    if (!strokes.length) fail('Draw something first.');
     let key = storedKey();
     if (!key) key = await askForKey();
-    if (!key) throw new Error('No Gemini key.');
+    if (!key) fail('A Gemini key is needed for the AI version.');
     beautifyBtn.disabled = true;
     aiStatus.classList.remove('err');
+    aiStatus.textContent = 'Redrawing...';
     const started = Date.now();
     const tick = setInterval(() => (aiStatus.textContent = `Redrawing... ${Math.round((Date.now() - started) / 1000)}s`), 500);
     try {
