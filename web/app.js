@@ -293,10 +293,14 @@ function storedKey() {
 
 const HOST = 'generativelanguage.googleapis.com';
 
-// Models that are listed for the key but refused when used (retired or closed to new users) are remembered and skipped.
-const BAD_MODELS_STORE = 'canvai-bad-models';
-const badModels = () => { try { return JSON.parse(lsGet(BAD_MODELS_STORE) || '[]'); } catch { return []; } };
-const markBad = (m) => lsPut(BAD_MODELS_STORE, JSON.stringify([...new Set([...badModels(), m])]));
+// Models that are listed for the key but refused when used are skipped until an expiry: a month for retired models,
+// a day for models the key has no quota for (a free-tier key on a paid-only model), so a later billing change is seen.
+const BAD_MODELS_STORE = 'canvai-bad-models-v2';
+const badMap = () => { try { return JSON.parse(lsGet(BAD_MODELS_STORE) || '{}'); } catch { return {}; } };
+const badModels = () => Object.entries(badMap()).filter(([, until]) => until > Date.now()).map(([m]) => m);
+const markBad = (m, days = 30) => lsPut(BAD_MODELS_STORE, JSON.stringify({ ...badMap(), [m]: Date.now() + days * 864e5 }));
+// A 429 whose quota limit is 0 means the key can never use this model, as opposed to a temporary rate limit.
+const noQuota = (status, msg) => status === 429 && /limit:\s*0\b/.test(msg);
 // Reads a replacement such as "use models/gemini-4-carbon" from a Gemini error message.
 const suggestedModel = (msg) => (String(msg).match(/use\s+models\/([\w.-]+)/i) || [])[1] || '';
 const refusedModel = (status, msg) => status === 404 || /no longer available|not found|deprecated|not supported/i.test(msg);
@@ -721,7 +725,7 @@ async function beautify(style) {
       let queue = saved && !badModels().includes(saved) ? [saved] : await findSvgModel(key);
       let model = '';
       let data = null;
-      for (let attempt = 0; attempt < 4 && queue.length; attempt++) {
+      for (let attempt = 0; attempt < 6 && queue.length; attempt++) {
         model = queue.shift();
         const res = await fetch(`https://${HOST}/v1beta/models/${model}:generateContent`, {
           method: 'POST',
@@ -734,13 +738,16 @@ async function beautify(style) {
           break;
         }
         const msg = (await res.json().catch(() => ({}))).error?.message || `Gemini answered ${res.status}.`;
-        if (!refusedModel(res.status, msg)) throw new Error(msg);
-        markBad(model);
+        const zero = noQuota(res.status, msg);
+        if (!zero && res.status !== 429 && !refusedModel(res.status, msg)) throw new Error(msg);
         lsPut(SVG_MODEL_STORE, '');
-        aiStatus.textContent = `${model} is unavailable, trying another model...`;
-        const next = suggestedModel(msg);
+        if (zero || res.status !== 429) markBad(model, zero ? 1 : 30);
         if (!queue.length) queue = await findSvgModel(key);
-        queue = [...new Set([next, ...queue].filter((m) => m && !badModels().includes(m)))];
+        // No quota on a Pro model usually means a free-tier key, so the other Pro models are skipped too.
+        if (zero && /pro/.test(model)) queue = queue.filter((m) => !/pro/.test(m));
+        const next = zero || res.status === 429 ? '' : suggestedModel(msg);
+        queue = [...new Set([next, ...queue].filter((m) => m && m !== model && !badModels().includes(m)))];
+        if (!queue.length) throw new Error(msg);
       }
       if (!data) throw new Error('No Gemini model on this key accepted the request.');
       const text = (data.candidates?.[0]?.content?.parts || []).filter((p) => p.text && !p.thought).map((p) => p.text).join('');
