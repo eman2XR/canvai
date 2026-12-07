@@ -1,0 +1,74 @@
+:root {
+  --bg: #f5f5f7;
+  --panel: #fff;
+  --ink: #1d1d1f;
+  --mute: #6e6e73;
+  --line: #d2d2d7;
+  --accent: #0071e3;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { display: flex; flex-direction: column; overflow: hidden; }
+
+.bar {
+  display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.bar h1 { font-size: 18px; margin: 0; }
+.tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; }
+.sep { width: 1px; height: 22px; background: var(--line); margin: 0 4px; }
+
+button {
+  font: inherit; font-size: 13px; padding: 6px 12px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer;
+}
+button:hover { background: #f0f0f2; }
+button.active, button.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+button.small { padding: 4px 10px; }
+.talk-btn { background: var(--accent); color: #fff; border-color: var(--accent); }
+.talk-btn:hover { background: #0062c4; }
+.talk-btn.on { background: #d70015; border-color: #d70015; }
+input[type=color] { width: 32px; height: 28px; border: 1px solid var(--line); border-radius: 6px; padding: 0; background: none; }
+input[type=range] { width: 90px; }
+
+main { flex: 1; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px; min-height: 0; }
+.pane { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; min-height: 0; }
+.draw { position: relative; }
+#canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+#canvas.erasing { cursor: cell; }
+.out { display: grid; grid-template-rows: 1fr minmax(120px, 35%); }
+.preview { display: flex; align-items: center; justify-content: center; border-bottom: 1px solid var(--line); min-height: 0;
+  background-image: linear-gradient(45deg, #f7f7f7 25%, transparent 25%), linear-gradient(-45deg, #f7f7f7 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #f7f7f7 75%), linear-gradient(-45deg, transparent 75%, #f7f7f7 75%);
+  background-size: 20px 20px; background-position: 0 0, 0 10px, 10px -10px, -10px 0; }
+.preview svg { width: 100%; height: 100%; }
+.code { margin: 0; padding: 10px 12px; overflow: auto; font: 11px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: var(--mute); white-space: pre-wrap; word-break: break-all; }
+
+.talk-panel {
+  position: fixed; right: 16px; bottom: 16px; width: min(380px, calc(100vw - 32px)); max-height: 50vh;
+  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 14px; box-shadow: 0 10px 40px rgba(0,0,0,.15); overflow: hidden;
+}
+.talk-head { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+.talk-head .status { flex: 1; color: var(--mute); font-size: 12px; }
+.talk-log { flex: 1; overflow: auto; padding: 8px 12px; font-size: 14px; }
+.talk-log p { margin: 6px 0; }
+.talk-log .you b { color: var(--accent); }
+.talk-log .gemini b { color: #8e44ad; }
+.talk-log .note { color: var(--mute); font-size: 12px; }
+#talkForm { display: flex; gap: 6px; padding: 8px 12px; border-top: 1px solid var(--line); }
+#talkForm input { flex: 1; font: inherit; font-size: 14px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; }
+
+dialog { border: none; border-radius: 14px; padding: 20px; width: min(380px, 90vw); box-shadow: 0 10px 40px rgba(0,0,0,.2); }
+dialog h2 { margin: 0 0 6px; font-size: 17px; }
+dialog p { margin: 0 0 12px; color: var(--mute); font-size: 13px; }
+dialog input { width: 100%; font: inherit; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+dialog .err { color: #d70015; margin: 8px 0 0; min-height: 1em; }
+dialog .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+
+@media (max-width: 800px) {
+  main { grid-template-columns: 1fr; grid-template-rows: 1.4fr 1fr; }
+}

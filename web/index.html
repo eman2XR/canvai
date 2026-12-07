@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' https://generativelanguage.googleapis.com wss://generativelanguage.googleapis.com; media-src 'self' blob:">
+  <title>Canvai</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="bar">
+    <h1>Canvai</h1>
+    <div class="tools" role="toolbar" aria-label="Drawing tools">
+      <button type="button" class="tool active" data-tool="pen" title="Pen (P)">Pen</button>
+      <button type="button" class="tool" data-tool="eraser" title="Eraser (E)">Eraser</button>
+      <input type="color" id="color" value="#1d1d1f" aria-label="Color">
+      <input type="range" id="width" min="1" max="40" value="4" aria-label="Line width">
+      <span class="sep"></span>
+      <button type="button" id="undo" title="Undo (Cmd+Z)">Undo</button>
+      <button type="button" id="redo" title="Redo (Shift+Cmd+Z)">Redo</button>
+      <button type="button" id="clear">Clear</button>
+      <span class="sep"></span>
+      <button type="button" id="copy">Copy SVG</button>
+      <button type="button" id="download">Download SVG</button>
+    </div>
+    <button type="button" id="talk" class="talk-btn">Talk to Gemini</button>
+  </header>
+
+  <main>
+    <section class="pane draw">
+      <canvas id="canvas" aria-label="Drawing canvas"></canvas>
+    </section>
+    <section class="pane out">
+      <div class="preview" id="preview" aria-label="SVG preview"></div>
+      <pre class="code" id="code"></pre>
+    </section>
+  </main>
+
+  <aside class="talk-panel" id="talkPanel" hidden>
+    <div class="talk-head">
+      <strong>Gemini Live</strong>
+      <span id="talkStatus" class="status">Off</span>
+      <button type="button" id="talkEnd" class="small">End</button>
+    </div>
+    <div class="talk-log" id="talkLog" aria-live="polite"></div>
+    <form id="talkForm" autocomplete="off">
+      <input name="t" type="text" placeholder="Speak, or type here" aria-label="Message">
+      <button type="submit" class="small">Send</button>
+    </form>
+  </aside>
+
+  <dialog id="keyDialog">
+    <form method="dialog" id="keyForm">
+      <h2>Gemini key</h2>
+      <p>Saved in this browser only, never in the repository.</p>
+      <input name="k" type="password" autocomplete="off" placeholder="AIza..." required>
+      <p class="err" id="keyErr"></p>
+      <div class="row">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button value="ok" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>
